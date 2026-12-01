@@ -76,6 +76,46 @@ __global__ void lb_first_kernel(const __half* __restrict__ x,
     }
 }
 
+
+// variant: no shared staging (x read straight from global; it is tiny and L2-resident)
+__global__ void lb_first_nosh_kernel(const __half* __restrict__ x,
+                                     const __half* __restrict__ v2p,
+                                     const int* __restrict__ Vbp,
+                                     const __half* __restrict__ sp,
+                                     const __half* __restrict__ v2r,
+                                     const int* __restrict__ Vbr,
+                                     const __half* __restrict__ sr,
+                                     float* __restrict__ z,
+                                     int IN, int R, int W_IN) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarp = blockDim.x >> 5;
+    const int stride = gridDim.x * nwarp;
+    for (int k = blockIdx.x * nwarp + warp; k < R; k += stride) {
+        float acc_p = 0.f, acc_r = 0.f;
+        const int* vp = Vbp + (long)k * W_IN;
+        const int* vr = Vbr + (long)k * W_IN;
+        for (int w = lane; w < W_IN; w += 32) {
+            int wp = vp[w], wr = vr[w];
+            int base = w * 32;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                float xv = __half2float(x[base + j]);
+                acc_p = fmaf((float)((wp >> j) & 1) * 2.f - 1.f, xv * __half2float(v2p[base + j]), acc_p);
+                acc_r = fmaf((float)((wr >> j) & 1) * 2.f - 1.f, xv * __half2float(v2r[base + j]), acc_r);
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            acc_p += __shfl_down_sync(0xffffffff, acc_p, off);
+            acc_r += __shfl_down_sync(0xffffffff, acc_r, off);
+        }
+        if (lane == 0) {
+            z[k] = acc_p * __half2float(sp[k]);
+            z[R + k] = acc_r * __half2float(sr[k]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- stage 2
 // 32 outputs per block, NWARP warps splitting the k (rank) range -> block reduction.
 __global__ void lb_second_kernel(const float* __restrict__ z,
@@ -162,6 +202,8 @@ torch::Tensor lb_forward_cuda(torch::Tensor x,      // (1, IN) fp16
             R, OUT, W_R, NWARP0);
         return y;
     }
+    const char* k1_env = getenv("LB_K1");
+    const bool k1_nosh = (k1_env && std::string(k1_env) == "nosh");
     const char* tpb_env = getenv("LB_TPB1");
     const int TPB = tpb_env ? atoi(tpb_env) : 128;
     const char* bpsm_env = getenv("LB_BPSM1");
@@ -174,10 +216,18 @@ torch::Tensor lb_forward_cuda(torch::Tensor x,      // (1, IN) fp16
     size_t shmem1 = 2 * IN * sizeof(float);
     TORCH_CHECK((long)shmem1 <= (long)dev_max_shmem,
                 "layer needs ", shmem1, " B of shared memory but device max is ", dev_max_shmem);
-    lb_first_kernel<<<nblocks1, TPB, shmem1>>>(
-        (const __half*)x.data_ptr(), (const __half*)v2p.data_ptr(), Vbp.data_ptr<int>(),
-        (const __half*)sp.data_ptr(), (const __half*)v2r.data_ptr(), Vbr.data_ptr<int>(),
-        (const __half*)sr.data_ptr(), z.data_ptr<float>(), IN, R, W_IN);
+    if (k1_nosh) {
+        int nb = (R + (TPB / 32) - 1) / (TPB / 32);
+        lb_first_nosh_kernel<<<nb, TPB>>>(
+            (const __half*)x.data_ptr(), (const __half*)v2p.data_ptr(), Vbp.data_ptr<int>(),
+            (const __half*)sp.data_ptr(), (const __half*)v2r.data_ptr(), Vbr.data_ptr<int>(),
+            (const __half*)sr.data_ptr(), z.data_ptr<float>(), IN, R, W_IN);
+    } else {
+        lb_first_kernel<<<nblocks1, TPB, shmem1>>>(
+            (const __half*)x.data_ptr(), (const __half*)v2p.data_ptr(), Vbp.data_ptr<int>(),
+            (const __half*)sp.data_ptr(), (const __half*)v2r.data_ptr(), Vbr.data_ptr<int>(),
+            (const __half*)sr.data_ptr(), z.data_ptr<float>(), IN, R, W_IN);
+    }
 
     if (mode == 1) return z;                 // stage 1 only
     const int NWARP = 6;                     // k-split (6 x 3 words for W_R = 18)
