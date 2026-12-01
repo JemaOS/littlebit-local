@@ -1,0 +1,48 @@
+{
+  "dtype": "float16",
+  "batch": 1,
+  "seqlen": 2048,
+  "variants": {
+    "fp16_dense": {
+      "load_s": 1.9,
+      "mem_after_load_gb": 2.451,
+      "prefill": {
+        "batch": 1,
+        "seqlen": 2048,
+        "seconds": 0.0871,
+        "tokens_per_s": 23503.7
+      },
+      "prefill_peak_gb": 2.658,
+      "decode": {
+        "new_tokens": 64,
+        "seconds": 0.4757,
+        "tokens_per_s": 134.55,
+        "prompt_len": 6
+      },
+      "decode_peak_gb": 2.658
+    },
+    "littlebit": {
+      "load_s": 2.62,
+      "mem_after_load_gb": 0.83,
+      "prefill": {
+        "batch": 1,
+        "seqlen": 2048,
+        "seconds": 0.0875,
+        "tokens_per_s": 23414.6
+      },
+      "prefill_peak_gb": 1.021,
+      "decode": {
+        "new_tokens": 64,
+        "seconds": 0.8414,
+        "tokens_per_s": 76.07,
+        "prompt_len": 6
+      },
+      "decode_peak_gb": 1.021
+    }
+  },
+  "speedup": {
+    "prefill": 1.0,
+    "decode": 0.57,
+    "memory": 2.95
+  }
+}

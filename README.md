@@ -209,7 +209,46 @@ Erreurs de reconstruction de l'init (Frobenius global) : 0,735 / 0,815 / 0,876 /
 > qualité. Le run 0,1 BPW le démontre (18,7× de gain en 200 steps, soit ~0,4 M tokens), mais reste
 > très loin des 53,76 du papier, obtenus avec **~1 milliard de tokens sur 4×H100** (facteur ≈ 2 500×).
 
-## 6. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
+## 6. Vitesse : ce que le code livré permet réellement
+
+Le papier annonce **11,6×** de speedup à 0,1 BPW. Mesure honnête possible avec le dépôt officiel :
+**aucun kernel CUDA n'y est publié** (pas de `.cu`, pas de `triton`, pas de `csrc/`, rien dans le
+README upstream). Tout ce qui suit est donc le **chemin PyTorch** que l'utilisateur obtient
+réellement — pas la revendication « kernel-level » du papier.
+
+Protocole (`scripts/bench_speed.py`, même GPU, même dtype float16, warmup 2, meilleur de 3 essais ;
+modèle OPT-1.3B, checkpoint LittleBit entraîné ici) :
+
+| Débit | prefill bs1×2048 (tok/s) | prefill bs8×512 (tok/s) | decode bs1 (tok/s) | mémoire GPU | disque |
+|---|---|---|---|---|---|
+| **FP16 dense** | 22 713 (1,00×) | 24 205 (1,00×) | **135,2** (1,00×) | 2,45 Go (1,0×) | 2,6 Go |
+| @0,55 BPW | 20 099 (**0,88×**) | 20 489 (**0,85×**) | 88,9 (**0,66×**) | 1,40 Go (1,75×) | 292 Mo (8,9×) |
+| @0,3 BPW | 23 415 (**1,00×**) | 24 259 (**1,05×**) | 76,1 (**0,57×**) | 0,83 Go (2,95×) | 254 Mo (10,2×) |
+| @0,1 BPW | **29 024** (**1,28×**) | **27 736** (**1,17×**) | 78,7 (**0,60×**) | **0,38 Go** (**6,38×**) | ~110 Mo (24×) |
+
+Lecture, en trois points :
+
+1. **Prefill (compute-bound)** : le gain n'apparaît qu'aux très bas débits — ×1,28 à 0,1 BPW.
+   À 0,55 BPW il est même **négatif (×0,88)**, et c'est structurel : avec la compensation résiduelle,
+   le facteur a un rang `r ≈ 0,55·d/2` et le chemin factorisé fait `2 × 2r(a+b)` MACs contre `a·b`
+   en dense — soit **autant de calculs** (1,03×). À 0,55 BPW, LittleBit est donc un **gain mémoire
+   pur**, pas un gain de calcul (c'est aussi pourquoi le « sweet spot » du papier est un compromis
+   qualité/taille, pas vitesse).
+2. **Decode (bs=1, latence/bande passante)** : **toujours plus lent** (0,57–0,66×). Le chemin
+   factorisé lance ~4 matmuls et 4 opérations élémentaires par couche linéaire (principal + résiduel),
+   soit ≈1 000 lancements de noyaux par token : à bs=1, le coût d'orchestration dépasse le calcul
+   économisé. **C'est exactement ce que les kernels du papier suppriment**, et ils ne sont pas dans
+   le dépôt : la revendication 11,6× n'est donc **ni confirmée ni infirmée** ici, elle est
+   **non reproductible en l'état**.
+3. **Mémoire** (le vrai gain, indépendant des kernels) : ×1,75 en VRAM à 0,55 BPW, ×6,38 à 0,1 BPW,
+   et ×8,9 à ×24 sur disque. Sur OPT-125M (même protocole) : prefill ×0,87, decode ×0,34, mémoire
+   ×1,89 — même conclusion, amplifiée par la petite taille.
+
+Conséquence pratique : avec ce dépôt, LittleBit sert à **faire tenir** un modèle (et à réduire la
+bande passante disque/VRAM), pas à l'accélérer ; pour espérer les gains de vitesse, il faudrait
+réimplémenter les noyaux binaires (popcount / CUDA).
+
+## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 
 Le projet communautaire [LittleBitLLM/littlebit](https://huggingface.co/LittleBitLLM/littlebit)
 publie la recette exacte et des mesures matérielles qui confirment nos analyses :
@@ -248,7 +287,7 @@ C'est la double preuve attendue : (1) notre harnais de chargement/évaluation es
 identique à 4 chiffres significatifs au chiffre publié), (2) un modèle LittleBit **entraîné**
 génère du texte cohérent en local sur cette machine, sans GPU.
 
-## 7. Limites assumées
+## 8. Limites assumées
 
 - Le papier utilise **4×H100 et ~1B tokens** de QAT par configuration ; nous sommes sur CPU avec un
   budget de quelques millions de tokens. Les PPL finaux locaux seront donc **loin** des valeurs du
@@ -277,6 +316,9 @@ génère du texte cohérent en local sur cette machine, sans GPU.
 - 2026-11-02 : meilleur modele : OPT-1.3B @0,55 BPW + ITQ, 6000 steps -> PPL 68,1 (x279 vs init),
   81 Mo de facteurs binaires, texte coherent, 69,9 tok/s ; ITQ = -29 % de PPL a budget egal ;
   limite identifiee : data-limited (5 epoques sur WikiText-2 train, 2 M tokens uniques).
+- 2026-11-27 : section 6 « vitesse » : FP16 vs LittleBit sur OPT-1.3B @0,55/0,3/0,1 BPW.
+  Prefill ×0,88 / ×1,00 / ×1,28 ; decode ×0,66 / ×0,57 / ×0,60 ; mémoire ×1,75 / ×2,95 / ×6,38.
+  Aucun kernel CUDA dans le dépôt officiel -> le 11,6× du papier n'est pas reproductible en l'état.
 - 2026-10-22 : reproduction exacte du FP du papier (OPT-1.3B **14,6237** vs 14,62) ; gain ITQ
   quantifié ; `RESULTS.md` généré ; QAT OPT-1.3B @0,1 BPW lancé ; publication de ce dépôt sur
   l'organisation GitHub JemaOS.
