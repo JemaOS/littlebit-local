@@ -67,11 +67,12 @@ def timed_prefill(model, ids):
 
 
 @torch.inference_mode()
-def timed_decode(model, enc, n_tokens, pad):
+def timed_decode(model, enc, n_tokens, pad, extra=None):
     torch.cuda.synchronize()
     t0 = time.perf_counter()
-    out = model.generate(**enc, max_new_tokens=n_tokens, do_sample=False, use_cache=True,
-                         pad_token_id=pad)
+    kw = dict(max_new_tokens=n_tokens, do_sample=False, use_cache=True, pad_token_id=pad)
+    kw.update(extra or {})
+    out = model.generate(**enc, **kw)
     torch.cuda.synchronize()
     return time.perf_counter() - (t0), out
 
@@ -86,6 +87,7 @@ def main():
     ap.add_argument("--seqlen", type=int, default=2048)
     ap.add_argument("--decode_tokens", type=int, default=64)
     ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--static_cache", action="store_true", help="use transformers StaticCache (no KV concat)")
     ap.add_argument("--report_json", default=None)
     ns = ap.parse_args()
 
@@ -115,7 +117,8 @@ def main():
         for k, m in variants.items():          # interleaved A/B
             pre_t[k].append(timed_prefill(m, ids))
             if ns.decode_tokens:
-                dt, out = timed_decode(m, enc, ns.decode_tokens, pad)
+                extra = {"cache_implementation": "static"} if ns.static_cache else {}
+                dt, out = timed_decode(m, enc, ns.decode_tokens, pad, extra)
                 dec_t[k].append(dt)
 
     n_new = out.shape[1] - enc["input_ids"].shape[1] if ns.decode_tokens else 0
