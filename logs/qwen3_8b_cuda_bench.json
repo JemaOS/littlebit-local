@@ -4,7 +4,7 @@
   "kernels": "hand-written CUDA, 2 launches/layer (merged paths), split-K stage 2, bit-plane shared layout",
   "decode_tokens_per_s": {
     "eager": 57.8,
-    "cuda_graph": 161.7,
+    "cuda_graph": 163.7,
     "triton_graph_reference": 64.4,
     "cuda_graph_32tok_run": 147.5
   },
@@ -21,12 +21,14 @@
     "bitplane_shared_layout": "stage1 43.2 -> 17.9 us (32-way bank conflict removed)",
     "totals_identity": "REJECTED: 23.4 vs 17.9 us (re-reads all shared; shared-bandwidth bound, not ALU)",
     "no_shared_stage1": "REJECTED: 44.3 vs 28.6 us (global/L2 reads beat shared staging badly)",
-    "split_degree_sweep": "stage2 NWARP 6->9 best (13.1 -> 12.2 us); stage1 nblk 56 best"
+    "split_degree_sweep": "stage2 NWARP 6->9 best (13.1 -> 12.2 us); stage1 nblk 56 best",
+    "ilp_stage1": "8 accumulator chains: 161.7 -> 163.7 tok/s (FMA latency not the bottleneck)"
   },
   "quality": {
     "ppl_wikitext2": 24.477,
     "text_ok": true
   },
   "ceiling_tokens_per_s": 645,
-  "fraction_of_ceiling": 0.25
+  "fraction_of_ceiling": 0.25,
+  "remaining_gap_analysis": "Per layer ~24.5 us vs ~6 us floor. Measured non-levers: FMA ILP (+1.2%), no-shared reads (-35%), totals identity (-24%). Remaining cost is shared/L2 latency of 252 strictly sequential layers; sm_89 has no distributed shared memory, so a persistent kernel only saves 1 launch/layer (~4%)."
 }
