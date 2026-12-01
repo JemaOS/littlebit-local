@@ -31,7 +31,7 @@ sys.path.insert(0, REPO)
 from quantization.utils import apply_littlebit_patch  # noqa: E402,F401
 from quantization.modules import LittleBitLinear  # noqa: E402
 
-from lb_triton import lb_forward_packed, pack_bits  # noqa: E402
+from lb_triton import lb_forward_packed, lb_forward_packed2, pack_bits  # noqa: E402
 
 
 def pack_V(V, r_pad):
@@ -97,13 +97,48 @@ class PackedLittleBitLinear(nn.Module):
         return y.reshape(*lead, self.out_f)
 
 
+class PackedLittleBitLinear2(nn.Module):
+    """Merged-path version: 2 kernel launches per layer (primary + residual in one kernel)."""
+
+    def __init__(self, mod, dtype):
+        super().__init__()
+        self.in_f, self.out_f = mod.in_features, mod.out_features
+        r = mod.V.shape[0]
+        self.r_pad = ((r + 63) // 64) * 64
+        for tag, V, U, v2, v1, u2, u1 in (
+            ("p", mod.V, mod.U, mod.v2, mod.v1, mod.u2, mod.u1),
+            ("r", mod.V_R, mod.U_R, mod.v2_R, mod.v1_R, mod.u2_R, mod.u1_R),
+        ):
+            self.register_buffer(f"Vb{tag}", pack_V(V, self.r_pad))
+            self.register_buffer(f"Ub{tag}", pack_U(U, self.r_pad))
+            s_pad = torch.zeros(self.r_pad, device=V.device, dtype=torch.float16)
+            s_pad[: (v1 * u2).numel()] = (v1 * u2).reshape(-1)
+            self.register_buffer(f"s{tag}", s_pad)
+            self.register_buffer(f"v2{tag}", v2.reshape(-1).to(torch.float16))
+            self.register_buffer(f"u1{tag}", u1.reshape(-1).to(torch.float16))
+        self.bias = None if mod.bias is None else mod.bias.detach().to(dtype)
+
+    def forward(self, x):
+        *lead, hid = x.shape
+        x2 = x.reshape(-1, hid).contiguous().to(torch.float16)
+        y = lb_forward_packed2(x2, self.Vbp, self.v2p, self.sp, self.Ubp, self.u1p,
+                               self.Vbr, self.v2r, self.sr, self.Ubr, self.u1r,
+                               self.r_pad, self.in_f, self.out_f)
+        if self.bias is not None:
+            y = y + self.bias
+        return y.reshape(*lead, self.out_f)
+
+
 @torch.no_grad()
-def pack_model(model, dtype=torch.float16):
+def pack_model(model, dtype=torch.float16, merged=True):
     n = 0
     for name, mod in list(model.named_modules()):
         if not isinstance(mod, LittleBitLinear):
             continue
-        new = PackedLittleBitLinear(mod, dtype)
+        if merged and mod.residual:
+            new = PackedLittleBitLinear2(mod, dtype)
+        else:
+            new = PackedLittleBitLinear(mod, dtype)
         parent, parts = model, name.split(".")
         for p in parts[:-1]:
             parent = getattr(parent, p)
@@ -160,6 +195,10 @@ def main():
     ap.add_argument("--seqlen", type=int, default=2048)
     ap.add_argument("--decode", type=int, default=64)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--load-device", default="cuda", choices=["cuda", "cpu"],
+                    help="load+pack on CPU then move to GPU (needed for 8B on 12 GB)")
+    ap.add_argument("--graph", action="store_true", help="also measure decode under a CUDA graph")
+    ap.add_argument("--no-ref", action="store_true", help="skip the dense-factor reference (memory)")
     ns = ap.parse_args()
     dtype = getattr(torch, ns.dtype)
 
@@ -167,36 +206,62 @@ def main():
     from quantization.hub import LittleBitModel
     from utils.datautils import load_tokenizer
 
-    model = LittleBitModel.from_pretrained(ns.model_dir, torch_dtype=dtype, device="cuda").model
+    model = LittleBitModel.from_pretrained(ns.model_dir, torch_dtype=dtype, device=ns.load_device).model
     model = model.eval().to(dtype)
     model.config.use_cache = True
     tok = load_tokenizer(ns.model_dir)
 
-    if ns.check_ppl:
-        p_ref = ppl(model, tok)
-        print(f"dense-factor (reference) PPL = {p_ref:.3f}", flush=True)
+    if ns.check_ppl and not ns.no_ref:
+        p_ref = ppl(model, tok) if ns.load_device == "cuda" else None
+        if p_ref is not None:
+            print(f"dense-factor (reference) PPL = {p_ref:.3f}", flush=True)
 
-    ref = copy.deepcopy(model)
-    from fastlb import fuse_littlebit
-    fuse_littlebit(ref, dtype)                      # dense-factor fused baseline
+    ref = None
+    if not ns.no_ref:
+        ref = copy.deepcopy(model)
+        from fastlb import fuse_littlebit
+        fuse_littlebit(ref, dtype)                  # dense-factor fused baseline
+        if ns.load_device == "cpu":
+            del ref; ref = None                     # cannot hold both on a 12 GB card
     n = pack_model(model, dtype)
     print(f"packed {n} layers (4 kernels each)", flush=True)
+    if ns.load_device == "cpu":
+        model = model.to("cuda")
+        torch.cuda.empty_cache()
+        print(f"moved packed model to GPU: peak {torch.cuda.max_memory_allocated()/1e9:.2f} GB", flush=True)
 
     if ns.check_ppl:
         p_pk = ppl(model, tok)
-        print(f"packed-kernel PPL = {p_pk:.3f} (Δ {p_pk - p_ref:+.3f})", flush=True)
+        print(f"packed-kernel PPL = {p_pk:.3f}", flush=True)
 
     if ns.bench:
-        for bs, sq in ((1, ns.seqlen),):
-            res = {}
-            for _ in range(2):                      # interleaved warmup
-                bench_model(ref, tok, bs, sq, ns.decode)
-                bench_model(model, tok, bs, sq, ns.decode)
-            pre_r, dec_r, _ = bench_model(ref, tok, bs, sq, ns.decode, ns.reps)
-            pre_p, dec_p, txt = bench_model(model, tok, bs, sq, ns.decode, ns.reps)
-            print(f"bs{bs}x{sq}: prefill fused {pre_r:.0f} tok/s | packed {pre_p:.0f} (x{pre_p/pre_r:.2f})")
-            print(f"          decode  fused {dec_r:.1f} tok/s | packed {dec_p:.1f} (x{dec_p/dec_r:.2f})")
-            print(f"          text: {txt[:110]!r}")
+        pre_p, dec_p, txt = bench_model(model, tok, 1, ns.seqlen, ns.decode, ns.reps)
+        if ref is not None:
+            pre_r, dec_r, _ = bench_model(ref, tok, 1, ns.seqlen, ns.decode, ns.reps)
+            print(f"packed: prefill {pre_p:.0f} tok/s (fused {pre_r:.0f}, x{pre_p/pre_r:.2f}) | "
+                  f"decode {dec_p:.1f} tok/s (fused {dec_r:.1f}, x{dec_p/dec_r:.2f})")
+        else:
+            print(f"packed: prefill {pre_p:.0f} tok/s | decode {dec_p:.1f} tok/s")
+        print(f"text: {txt[:110]!r}", flush=True)
+
+    if ns.graph:
+        from graph_decode import GraphGreedy
+        import time as _t
+        gd = GraphGreedy(model, dtype, ns.decode, 8)
+        enc = tok("The capital of France is", return_tensors="pt").to("cuda")
+        for _ in range(2):
+            nxt = gd.prefill(enc["input_ids"])
+            for _ in range(ns.decode):
+                nxt = gd.step(nxt)
+        torch.cuda.synchronize()
+        ts = []
+        for _ in range(ns.reps):
+            torch.cuda.synchronize(); t0 = _t.perf_counter()
+            nxt = gd.prefill(enc["input_ids"])
+            for _ in range(ns.decode):
+                nxt = gd.step(nxt)
+            torch.cuda.synchronize(); ts.append(_t.perf_counter() - t0)
+        print(f"decode CUDA graph: {ns.decode/min(ts):.1f} tok/s", flush=True)
 
 
 if __name__ == "__main__":

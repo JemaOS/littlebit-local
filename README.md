@@ -378,6 +378,31 @@ Trois enseignements :
 Reproduction : `python scripts/lb_packed_model.py --check-ppl --bench` et
 `python scripts/graph_decode.py --packed --check --bench`.
 
+### 6.10 Modèle 8B réel sur 12 Go : Qwen3-8B @0,55 BPW
+
+Checkpoint entraîné `LittleBitLLM/littlebit-qwen3-8b-0.55bpw` exécuté sur cette carte
+(RTX 4070 SUPER 12 Go). Rappel : le FP16 pèse **16,4 Go** et ne rentre pas du tout.
+
+| Étape | decode bs1 | prefill | VRAM |
+|---|---|---|---|
+| kernels packés, 4 lancements/couche (eager) | 21,1 tok/s | — | — |
+| **chemins fusionnés** (2 lancements/couche, eager) | 31,4 tok/s | 2 085 tok/s | 2,98 Go |
+| + **CUDA Graph** | 57,3 tok/s | — | — |
+| + **tuiles ajustées** (BR=32/BB=256/split 16 ; BA=32/BK=64/warps 2) | **64,4 tok/s** | **2 332 tok/s** | **2,98 Go** |
+
+Qualité inchangée : PPL WikiText-2 **24,48** (vs 9,73 en BF16, ×2,5) et texte cohérent
+(*« the capital of the French Republic… in the city of Paris »*). Artefact : `logs/qwen3_8b_packed_bench.json`.
+
+**Tentative GEMV (négative, documentée)** : pour T=1, `tl.dot` gaspille 15/16 rangées, on a donc écrit
+un chemin GEMV sans tenseurs cores → **0,077 ms/couche contre 0,064 ms** pour le `tl.dot` : les
+réductions Triton et le dépliage de bits coûtent plus que le gaspillage. Rejeté.
+
+**Où est le plafond** : 252 couches × 0,064 ms ≈ 16 ms/token, soit ~62-64 tok/s — mesuré 64,4.
+Le plafond mémoire théorique (466 Mo de bits/token à 330 Go/s) est ~645 tok/s : on est à 10 %,
+parce que chaque couche est une **dépendance séquentielle** de 30-60 µs. Les leviers restants sont
+mécaniques mais lourds : kernels **CUDA** faits main (warp-level popcount/dp4a) au lieu de Triton, et
+surtout le **batch** (le débit total scale ~linéairement : à bs=8 on amortit la lecture des poids).
+
 ## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 
 Le projet communautaire [LittleBitLLM/littlebit](https://huggingface.co/LittleBitLLM/littlebit)
@@ -446,6 +471,10 @@ génère du texte cohérent en local sur cette machine, sans GPU.
 - 2026-11-02 : meilleur modele : OPT-1.3B @0,55 BPW + ITQ, 6000 steps -> PPL 68,1 (x279 vs init),
   81 Mo de facteurs binaires, texte coherent, 69,9 tok/s ; ITQ = -29 % de PPL a budget egal ;
   limite identifiee : data-limited (5 epoques sur WikiText-2 train, 2 M tokens uniques).
+- 2026-12-01 : **Qwen3-8B @0,55 BPW sur 12 Go** : 21,1 (eager 4 kernels) -> 31,4 (chemins fusionnés)
+  -> 57,3 (CUDA Graph) -> **64,4 tok/s** (tuiles ajustées), 2 332 tok/s en prefill, **2,98 Go** de
+  VRAM ; PPL 24,48 et texte cohérent. Chemin GEMV T=1 testé et **rejeté** (0,077 vs 0,064 ms/couche).
+  Plafond: 252 couches séquentielles x 64 µs ; leviers restants = kernels CUDA warp-level + batch.
 - 2026-12-01 : **intégration modèle complet** des kernels packés : PPL 68,077 vs 68,007 (Δ bruit),
   32/32 tokens identiques sous CUDA Graph. Eager 52 tok/s (overhead de 576 lancements/token) ->
   **155,6 tok/s sous graph** (parité avec la fusion, ×1,18 vs FP16), et surtout **90 Mo de poids en
