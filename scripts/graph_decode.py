@@ -105,6 +105,7 @@ def main():
     ap.add_argument("--model_id", default="models/opt-1.3b")
     ap.add_argument("--littlebit_dir", default=None)
     ap.add_argument("--fuse", action="store_true")
+    ap.add_argument("--packed", action="store_true", help="use the 1-bit packed Triton kernels")
     ap.add_argument("--dtype", default="float16", choices=["float16", "bfloat16"])
     ap.add_argument("--max_new", type=int, default=64)
     ap.add_argument("--reps", type=int, default=3)
@@ -122,7 +123,10 @@ def main():
         from quantization.hub import LittleBitModel
         model = LittleBitModel.from_pretrained(ns.littlebit_dir, torch_dtype=dtype, device="cuda").model
         model = model.eval().to(dtype)
-        if ns.fuse:
+        if ns.packed:
+            from lb_packed_model import pack_model
+            print(f"packed {pack_model(model, dtype)} layers")
+        elif ns.fuse:
             from fastlb import fuse_littlebit
             print(f"fused {fuse_littlebit(model, dtype)} layers")
     else:
