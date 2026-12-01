@@ -450,10 +450,12 @@ Deux corrections qui ont compté, et un échec instructif :
 3. **Rejeté** : l'identité `Σ(2b−1)x = 2Σbx − Σx` pour économiser 3 opérations sur 6 → **23,4 vs
    17,9 µs**, parce qu'elle relit tout le shared une seconde fois : le kernel est limité par la
    bande passante shared, pas par l'ALU.
+4. **Rejeté** : supprimer le staging de `x` (lecture directe depuis le global/L2) → **44,3 vs
+   28,6 µs**. Le staging shared, malgré sa duplication par bloc, reste nettement meilleur.
 
-Effet bout-en-bout (Qwen3-8B @0,55, 12 Go) : **147,5 tok/s** sous CUDA Graph (57,8 en eager),
-2 328 tok/s en prefill, 3,24 Go. Soit **23 % du plafond mémoire** (~645 tok/s), contre 10 % avant
-les kernels CUDA et 4 % avec Triton.
+Effet bout-en-bout (Qwen3-8B @0,55, 12 Go) : **156 tok/s** sous CUDA Graph (147,5-156 selon la
+longueur de mesure ; 57,7 en eager), 2 312 tok/s en prefill, 3,24 Go. Soit **~24 % du plafond
+mémoire** (~645 tok/s), contre 10 % avant les kernels CUDA et 4 % avec Triton.
 
 ## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 
