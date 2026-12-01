@@ -453,10 +453,16 @@ Deux corrections qui ont compté, et un échec instructif :
 4. **Rejeté** : supprimer le staging de `x` (lecture directe depuis le global/L2) → **44,3 vs
    28,6 µs**. Le staging shared, malgré sa duplication par bloc, reste nettement meilleur.
 
-Effet bout-en-bout (Qwen3-8B @0,55, 12 Go) : **161,7 tok/s** sous CUDA Graph (156 avec un split de
-6, 57,7 en eager), 2 317 tok/s en prefill, 3,24 Go. Soit **~25 % du plafond mémoire** (~645 tok/s),
-contre 10 % avant les kernels CUDA et 4 % avec Triton. Balayages : nombre de blocs de l'étage 1
-(56 optimal, 21 µs) et degré de split de l'étage 2 (9 warps optimal, 12,2 µs).
+Effet bout-en-bout (Qwen3-8B @0,55, 12 Go) : **163,7 tok/s** sous CUDA Graph (161,7 avec 4
+accumulateurs en moins, 57,7 en eager), 2 317 tok/s en prefill, 3,24 Go. Soit **~25 % du plafond
+mémoire** (~645 tok/s), contre 10 % avant les kernels CUDA et 4 % avec Triton.
+
+Balayages et variantes mesurées (toutes documentées) : blocs de l'étage 1 (56 optimal) ; split de
+l'étage 2 (9 warps optimal) ; **8 chaînes d'accumulateurs** à l'étage 1 (161,7 → 163,7 tok/s, donc
+la latence des FMA n'est pas le goulot) ; **rejetés** : lecture globale de `x` (−35 %), identité des
+totaux (−24 %). Analyse du facteur 4 restant : ~24,5 µs par couche contre ~6 µs de plancher, sur une
+chaîne de 252 couches strictement séquentielles ; sm_89 n'ayant pas de shared memory distribuée, un
+noyau persistant ne gagnerait qu'un lancement par couche (~4 %), pas le facteur 4.
 
 ## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 

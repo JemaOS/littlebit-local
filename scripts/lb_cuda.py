@@ -55,16 +55,26 @@ __global__ void lb_first_kernel(const __half* __restrict__ x,
         float acc_p = 0.f, acc_r = 0.f;
         const int* vp = Vbp + (long)k * W_IN;
         const int* vr = Vbr + (long)k * W_IN;
+        float ap0 = 0.f, ap1 = 0.f, ap2 = 0.f, ap3 = 0.f;
+        float ar0 = 0.f, ar1 = 0.f, ar2 = 0.f, ar3 = 0.f;
         for (int w = lane; w < W_IN; w += 32) {
             int wp = vp[w];
             int wr = vr[w];
-            int base = w * 32;
 #pragma unroll
-            for (int j = 0; j < 32; ++j) {
-                acc_p = fmaf((float)((wp >> j) & 1) * 2.f - 1.f, sx_p[j * W_IN + w], acc_p);
-                acc_r = fmaf((float)((wr >> j) & 1) * 2.f - 1.f, sx_r[j * W_IN + w], acc_r);
+            for (int j = 0; j < 32; j += 4) {
+                // 8 independent accumulator chains -> hides the 4-cycle FMA latency
+                ap0 = fmaf((float)((wp >> (j + 0)) & 1) * 2.f - 1.f, sx_p[(j + 0) * W_IN + w], ap0);
+                ap1 = fmaf((float)((wp >> (j + 1)) & 1) * 2.f - 1.f, sx_p[(j + 1) * W_IN + w], ap1);
+                ap2 = fmaf((float)((wp >> (j + 2)) & 1) * 2.f - 1.f, sx_p[(j + 2) * W_IN + w], ap2);
+                ap3 = fmaf((float)((wp >> (j + 3)) & 1) * 2.f - 1.f, sx_p[(j + 3) * W_IN + w], ap3);
+                ar0 = fmaf((float)((wr >> (j + 0)) & 1) * 2.f - 1.f, sx_r[(j + 0) * W_IN + w], ar0);
+                ar1 = fmaf((float)((wr >> (j + 1)) & 1) * 2.f - 1.f, sx_r[(j + 1) * W_IN + w], ar1);
+                ar2 = fmaf((float)((wr >> (j + 2)) & 1) * 2.f - 1.f, sx_r[(j + 2) * W_IN + w], ar2);
+                ar3 = fmaf((float)((wr >> (j + 3)) & 1) * 2.f - 1.f, sx_r[(j + 3) * W_IN + w], ar3);
             }
         }
+        acc_p += (ap0 + ap1) + (ap2 + ap3);
+        acc_r += (ar0 + ar1) + (ar2 + ar3);
         for (int off = 16; off > 0; off >>= 1) {
             acc_p += __shfl_down_sync(0xffffffff, acc_p, off);
             acc_r += __shfl_down_sync(0xffffffff, acc_r, off);
