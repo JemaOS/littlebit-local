@@ -1,5 +1,13 @@
 # LittleBit local — sub-1-bit quantization of local LLMs (reproduction & working setup)
 
+## About
+
+A reproducible, measured reproduction of LittleBit (NeurIPS 2025) that actually **runs on a single
+12 GB consumer GPU**: Dual-SVID initialisation, sub-1-bit QAT distillation, packed-checkpoint export,
+local generation, plus the inference optimisations the official repo does not ship (scale folding
+into 2 GEMMs, Triton and hand-written CUDA kernels on 1-bit packed factors, CUDA-graph decoding).
+Every claim below is backed by a `logs/*.json` artefact.
+
 Local reproduction of *LittleBit: Ultra Low-Bit Quantization via Latent Factorization*
 (Banseok Lee, Dongkyu Kim, Youngcheon You, Youngmin Kim — NeurIPS 2025, arXiv:2506.13771),
 built on the official code ([SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit)),
