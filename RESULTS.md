@@ -1,6 +1,6 @@
 # LittleBit — résultats agrégés
 
-Généré par `scripts/report.py` le 2026-11-04 04:08. Toutes les valeurs proviennent des rapports `logs/*.json` (aucune saisie manuelle).
+Généré par `scripts/report.py` le 2026-12-01 09:17. Toutes les valeurs proviennent des rapports `logs/*.json` (aucune saisie manuelle).
 
 ## Perplexité
 
@@ -14,6 +14,9 @@ Généré par `scripts/report.py` le 2026-11-04 04:08. Toutes les valeurs provie
 | `125m_itq_e0.55.json` | opt-125m | 0.55 | — | 6683.3140 | — | 0.666 | 24.0x |
 | `125m_itq_e1.0.json` | opt-125m | 1.00 | — | 8768.1260 | — | 1.116 | 14.3x |
 | `eval_125m_qat30.json` | opt125m-0.3-qat | — | — | 2289.1541 | 158.7 | — | —x |
+| `fastlb_0.1.json` | opt1.3b-0.1-qat-long | — | — | 536.5105 | — | — | —x |
+| `fastlb_0.3.json` | opt1.3b-0.3-qat-long | — | — | 146.2460 | — | — | —x |
+| `fastlb_0.55.json` | opt1.3b-0.55-qat-itq-6k | — | — | 68.0057 | — | — | —x |
 | `fp.json` | opt-1.3b | 1.00 | — | 14.6237 | — | — | —x |
 | `fp_c4.json` | opt-1.3b | 1.00 | 14.7279 | — | — | — | —x |
 | `init_0.1.json` | opt-1.3b | 0.10 | — | 14501.8047 | — | 0.132 | 121.1x |

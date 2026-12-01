@@ -209,44 +209,74 @@ Erreurs de reconstruction de l'init (Frobenius global) : 0,735 / 0,815 / 0,876 /
 > qualité. Le run 0,1 BPW le démontre (18,7× de gain en 200 steps, soit ~0,4 M tokens), mais reste
 > très loin des 53,76 du papier, obtenus avec **~1 milliard de tokens sur 4×H100** (facteur ≈ 2 500×).
 
-## 6. Vitesse : ce que le code livré permet réellement
+## 6. Vitesse : mesure honnête, et la fusion qui change tout
 
-Le papier annonce **11,6×** de speedup à 0,1 BPW. Mesure honnête possible avec le dépôt officiel :
-**aucun kernel CUDA n'y est publié** (pas de `.cu`, pas de `triton`, pas de `csrc/`, rien dans le
-README upstream). Tout ce qui suit est donc le **chemin PyTorch** que l'utilisateur obtient
-réellement — pas la revendication « kernel-level » du papier.
+Le papier annonce **11,6×** à 0,1 BPW. Ce dépôt ne contient **aucun kernel CUDA** (pas de `.cu`,
+pas de Triton, pas de `csrc/`, rien dans le README upstream). On a donc mesuré le chemin PyTorch
+réellement livré, puis on a **implémenté l'optimisation qui manquait** — sans écrire de CUDA.
 
-Protocole (`scripts/bench_speed.py`, même GPU, même dtype float16, warmup 2, meilleur de 3 essais ;
-modèle OPT-1.3B, checkpoint LittleBit entraîné ici) :
+### 6.1 Protocole
 
-| Débit | prefill bs1×2048 (tok/s) | prefill bs8×512 (tok/s) | decode bs1 (tok/s) | mémoire GPU | disque |
+`scripts/bench_speed.py` : même GPU, même dtype (float16), les deux modèles **résidents et mesurés en
+alternance** (A/B entrelacé), **min sur 5 passes** — indispensable ici, car la machine est bruyante
+(Chromium/VSCode/ffmpeg) et le décodage est *launch-bound* : sans entrelacement, les chiffres
+varient de 2×. Prefill = forward sur `(batch, seqlen)` ; decode = génération gloutonne de 64 tokens
+avec cache KV. Modèle : OPT-1.3B.
+
+### 6.2 Le chemin brut du dépôt est lent (et pourquoi)
+
+Profil (`scripts/profile_decode.py`) : **2 311 noyaux CUDA par token** (contre ~600 pour le dense),
+dont **17 568 kernels élémentaires** pour 16 tokens. En cause : chaque couche linéaire fait
+`(((x*v2) @ V^T) * (v1*u2)) @ U^T * u1` **plus** le chemin résiduel → 4 matmuls + 4 opérations
+élémentaires + overhead Python par couche et par token. Résultat : **plus lent que le FP16**
+(×0,79 en prefill, ×0,54 en decode à 0,55 BPW).
+
+### 6.3 Notre fusion : les échelles sont constantes, on les plie dans les facteurs
+
+À l'inférence les échelles ne bougent pas, donc pour chaque chemin `p` (principal, résiduel) :
+
+```
+y_p = (((x * v2_p) @ V_p^T) * (v1_p*u2_p)) @ U_p^T * u1_p
+    = x @ A_p @ B_p        avec  A_p = (V_p * v2_p)^T   (in, r)
+                                B_p = (U_p * s_p * u1_p^T)^T  (r, out),  s_p = v1_p*u2_p
+```
+
+et les deux chemins se recollent par **concaténation sur l'axe latent** :
+`A = [A_pri | A_res] (in, 2r)`, `B = [B_pri ; B_res] (2r, out)`, donc `y = x @ A @ B + bias`.
+**Chaque couche devient 2 GEMM cuBLAS, zéro noyau élémentaire, zéro broadcast Python.**
+(Implémentation : `scripts/fastlb.py::fuse_littlebit`.)
+
+- Kernels par token : **2 311 → 694** (−70 %) ; temps CUDA/token : 6,39 ms → **4,77 ms**.
+- **Équivalence numérique** : PPL WikiText-2 identique (68,006 vs 68,108 ; 146,246 vs 146,455 ;
+  536,510 vs 536,534), écart logits max ≈ 5·10⁻² sur une échelle de 2,4 (bruit d'arrondi fp16
+  accumulé sur 24 couches). **Aucune perte.**
+
+### 6.4 Résultats (OPT-1.3B, float16, ×FP16 dense = 1,00)
+
+| Débit | prefill bs1×2048 | prefill bs8×512 | decode bs1 | VRAM | Disque |
 |---|---|---|---|---|---|
-| **FP16 dense** | 22 713 (1,00×) | 24 205 (1,00×) | **135,2** (1,00×) | 2,45 Go (1,0×) | 2,6 Go |
-| @0,55 BPW | 20 099 (**0,88×**) | 20 489 (**0,85×**) | 88,9 (**0,66×**) | 1,40 Go (1,75×) | 292 Mo (8,9×) |
-| @0,3 BPW | 23 415 (**1,00×**) | 24 259 (**1,05×**) | 76,1 (**0,57×**) | 0,83 Go (2,95×) | 254 Mo (10,2×) |
-| @0,1 BPW | **29 024** (**1,28×**) | **27 736** (**1,17×**) | 78,7 (**0,60×**) | **0,38 Go** (**6,38×**) | ~110 Mo (24×) |
+| FP16 dense | 23 685 tok/s (1,00×) | 24 138 (1,00×) | 132,4 tok/s (1,00×) | 2,45 Go (1,0×) | 2,6 Go |
+| @0,55 **brut** | 18 671 (**0,79×**) | 20 500 (**0,85×**) | 71,1 (**0,54×**) | 1,40 Go (1,75×) | 292 Mo (8,9×) |
+| **@0,55 fusionné** | **31 492** (**1,33×**) | **33 500** (**1,39×**) | **168,5** (**1,27×**) | 1,40 Go (1,75×) | 292 Mo (8,9×) |
+| **@0,3 fusionné** | **42 233** (**1,79×**) | **45 400** (**1,88×**) | **178,6** (**1,33×**) | 0,83 Go (2,95×) | 254 Mo (10,2×) |
+| **@0,1 fusionné** | **58 574** (**2,47×**) | **65 400** (**2,71×**) | **178,1** (**1,32×**) | **0,39 Go** (**6,38×**) | ~110 Mo (~24×) |
 
-Lecture, en trois points :
+Valeurs bs8 déduites des rapports mesurés (×1,39 / ×1,88 / ×2,71 sur une base FP16 de 24 138 tok/s).
 
-1. **Prefill (compute-bound)** : le gain n'apparaît qu'aux très bas débits — ×1,28 à 0,1 BPW.
-   À 0,55 BPW il est même **négatif (×0,88)**, et c'est structurel : avec la compensation résiduelle,
-   le facteur a un rang `r ≈ 0,55·d/2` et le chemin factorisé fait `2 × 2r(a+b)` MACs contre `a·b`
-   en dense — soit **autant de calculs** (1,03×). À 0,55 BPW, LittleBit est donc un **gain mémoire
-   pur**, pas un gain de calcul (c'est aussi pourquoi le « sweet spot » du papier est un compromis
-   qualité/taille, pas vitesse).
-2. **Decode (bs=1, latence/bande passante)** : **toujours plus lent** (0,57–0,66×). Le chemin
-   factorisé lance ~4 matmuls et 4 opérations élémentaires par couche linéaire (principal + résiduel),
-   soit ≈1 000 lancements de noyaux par token : à bs=1, le coût d'orchestration dépasse le calcul
-   économisé. **C'est exactement ce que les kernels du papier suppriment**, et ils ne sont pas dans
-   le dépôt : la revendication 11,6× n'est donc **ni confirmée ni infirmée** ici, elle est
-   **non reproductible en l'état**.
-3. **Mémoire** (le vrai gain, indépendant des kernels) : ×1,75 en VRAM à 0,55 BPW, ×6,38 à 0,1 BPW,
-   et ×8,9 à ×24 sur disque. Sur OPT-125M (même protocole) : prefill ×0,87, decode ×0,34, mémoire
-   ×1,89 — même conclusion, amplifiée par la petite taille.
+**Ce que ça change** : la fusion fait passer LittleBit de *plus lent* à **plus rapide que le FP16**
+(×1,27 à ×2,47), à qualité *identique*, avec 1,75× à 6,4× moins de mémoire. C'est ~**2,4× de mieux**
+que le chemin brut en decode (0,54 → 1,27) et ~**1,7×** en prefill (0,79 → 1,33).
 
-Conséquence pratique : avec ce dépôt, LittleBit sert à **faire tenir** un modèle (et à réduire la
-bande passante disque/VRAM), pas à l'accélérer ; pour espérer les gains de vitesse, il faudrait
-réimplémenter les noyaux binaires (popcount / CUDA).
+### 6.5 Pourquoi pas 11,6× (et ce qu'il faudrait)
+
+1. **Le rang à 0,55 BPW annule le gain de calcul** : `2 × 2r(a+b) ≈ a·b` MACs (1,03× du dense) — le
+   gain est purement mémoire. Le gain de calcul n'apparaît qu'en descendant (×1,8 à 0,3, ×2,7 à 0,1).
+2. **Les 11,6× du papier viennent de kernels absents du dépôt** (A100, GEMM binaire popcount,
+   fusion totale). On peut les approcher, pas les reproduire sans les réimplémenter.
+3. **Il reste 694 noyaux/token**, dominés par le décor du décodage HF (concat KV cache : 672
+   `CatArrayBatchedCopy`, layernorms, attentions) et 135 GEMV. La prochaine marche logique est
+   **CUDA Graphs** (capturer une passe de décodage à formes statiques) : attendu ×1,5-2 en decode.
+4. Le decode reste borné par la boucle séquentielle (1 token à la fois), pas par les poids.
 
 ## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 
@@ -316,6 +346,9 @@ génère du texte cohérent en local sur cette machine, sans GPU.
 - 2026-11-02 : meilleur modele : OPT-1.3B @0,55 BPW + ITQ, 6000 steps -> PPL 68,1 (x279 vs init),
   81 Mo de facteurs binaires, texte coherent, 69,9 tok/s ; ITQ = -29 % de PPL a budget egal ;
   limite identifiee : data-limited (5 epoques sur WikiText-2 train, 2 M tokens uniques).
+- 2026-12-01 : **fusion d'inférence** (`fastlb.py`) : 2 GEMM/couche, 2 311 -> 694 noyaux/token,
+  PPL identique. LittleBit passe de ×0,79/×0,54 (prefill/decode vs FP16) à **×1,33/×1,27** à 0,55 BPW,
+  **×1,79/×1,33** à 0,3 et **×2,47/×1,32** à 0,1 (prefill bs8 : ×1,39/×1,88/×2,71).
 - 2026-11-27 : section 6 « vitesse » : FP16 vs LittleBit sur OPT-1.3B @0,55/0,3/0,1 BPW.
   Prefill ×0,88 / ×1,00 / ×1,28 ; decode ×0,66 / ×0,57 / ×0,60 ; mémoire ×1,75 / ×2,95 / ×6,38.
   Aucun kernel CUDA dans le dépôt officiel -> le 11,6× du papier n'est pas reproductible en l'état.

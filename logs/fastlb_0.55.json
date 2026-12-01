@@ -1,0 +1,11 @@
+{
+  "model_dir": "out/opt1.3b-0.55-qat-itq-6k",
+  "dtype": "float16",
+  "fused_layers": 144,
+  "equiv_max_abs": 0.0625,
+  "equiv_rel_frob": 0.0017177847912535071,
+  "prefill_tokens_per_s": 30730.9,
+  "decode_tokens_per_s": 166.62,
+  "peak_gb": 1.4,
+  "ppl_wikitext2": 68.00567626953125
+}
