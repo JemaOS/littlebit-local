@@ -267,7 +267,44 @@ Valeurs bs8 déduites des rapports mesurés (×1,39 / ×1,88 / ×2,71 sur une ba
 (×1,27 à ×2,47), à qualité *identique*, avec 1,75× à 6,4× moins de mémoire. C'est ~**2,4× de mieux**
 que le chemin brut en decode (0,54 → 1,27) et ~**1,7×** en prefill (0,79 → 1,33).
 
-### 6.5 Pourquoi pas 11,6× (et ce qu'il faudrait)
+### 6.5 CUDA Graphs : correct mais peu rentable (le goulot n'est pas là)
+
+`scripts/graph_decode.py` : prefill dynamique, puis **une étape de décodage capturée** (StaticCache
+préalloué, buffers `input_ids`/`attention_mask`/`cache_position` de tailles fixes, `graph.replay()`).
+
+- **Équivalence : 32/32 tokens identiques** au chemin eager, même texte généré.
+- Gain : **199 tok/s vs 186** (+7 %). Pourquoi si peu ? Parce qu'après la fusion, le temps est passé
+  dans les **GEMV eux-mêmes** (formes 1×2048 · 2048×528 : usage GPU très faible), pas dans les
+  intervalles entre lancements. Les graphs suppriment les trous, pas l'inefficacité des petits GEMM.
+
+### 6.6 Où est le vrai plafond : bande passante et taille de batch
+
+Mesures (décodage, cache dynamique, `scripts/bench_speed.py` + test batch) :
+
+| Variante | poids des facteurs | decode bs1 | decode bs8 |
+|---|---|---|---|
+| FP16 dense | 2 632 Mo | 135,6 tok/s | 989 tok/s |
+| **LB 0,55 fusionné** | **215 Mo** | **168,3** (**×1,24**) | **1 178** (**×1,19**) |
+| **LB 0,3 fusionné** | ~118 Mo | **186,4** (**×1,37**) | **1 460** (**×1,48**) |
+| **LB 0,1 fusionné** | ~52 Mo | **185,1** (**×1,37**) | **1 319** (**×1,33**) |
+
+Lecture physique : à bs=1 on lit 215 Mo par token en 5,9 ms, soit **35 Go/s** — très loin du débit
+mémoire de la machine. Le débit total **scale linéairement avec le batch** (161 → 1 227 tok/s de
+bs1 à bs8) jusqu'à atteindre **263 Go/s**, le plafond mémoire. Conclusion : en décodage mono-flux le
+GPU est **sous-utilisé** (petits GEMM), et le levier pratique est le **batch**, pas les graphs.
+
+### 6.7 Pourquoi pas 11,6× (et ce qu'il faudrait)
+
+1. **Le rang à 0,55 BPW annule le gain de calcul** : `2 × 2r(a+b) ≈ a·b` MACs (1,03× du dense) — le
+   gain est purement mémoire. Le gain de calcul n'apparaît qu'en descendant (×1,8 à 0,3, ×2,7 à 0,1).
+2. **Les 11,6× du papier viennent de kernels absents du dépôt** (A100, GEMM binaire popcount sur
+   poids **bit-packés**, fusion totale). Ici les facteurs restent **dense fp16 en VRAM** : on lit
+   215 Mo/token au lieu de ~14 Mo si les bits étaient gardés packés et consommés par le noyau.
+   C'est **ce** facteur (~15×) qui expliquerait l'ordre de grandeur du papier, pas les graphs.
+3. Piste restante, hors périmètre d'un gain rapide : kernel Triton/CUDA qui lit les facteurs
+   **int32 packés**, les déplie en registres et fait les 2 GEMM fusionnés (l'approche de l'article).
+
+
 
 1. **Le rang à 0,55 BPW annule le gain de calcul** : `2 × 2r(a+b) ≈ a·b` MACs (1,03× du dense) — le
    gain est purement mémoire. Le gain de calcul n'apparaît qu'en descendant (×1,8 à 0,3, ×2,7 à 0,1).
@@ -346,6 +383,9 @@ génère du texte cohérent en local sur cette machine, sans GPU.
 - 2026-11-02 : meilleur modele : OPT-1.3B @0,55 BPW + ITQ, 6000 steps -> PPL 68,1 (x279 vs init),
   81 Mo de facteurs binaires, texte coherent, 69,9 tok/s ; ITQ = -29 % de PPL a budget egal ;
   limite identifiee : data-limited (5 epoques sur WikiText-2 train, 2 M tokens uniques).
+- 2026-12-01 : CUDA Graphs (`graph_decode.py`) : 32/32 tokens identiques, +7 % seulement -> le
+  goulot est l'utilisation GPU des petits GEMM, pas les lancements. Mesure batch : 161 -> 1 227 tok/s
+  (bs1 -> bs8), 35 -> 263 Go/s = plafond mémoire ; 0,3 BPW ×1,48 vs FP16 à bs8.
 - 2026-12-01 : **fusion d'inférence** (`fastlb.py`) : 2 GEMM/couche, 2 311 -> 694 noyaux/token,
   PPL identique. LittleBit passe de ×0,79/×0,54 (prefill/decode vs FP16) à **×1,33/×1,27** à 0,55 BPW,
   **×1,79/×1,33** à 0,3 et **×2,47/×1,32** à 0,1 (prefill bs8 : ×1,39/×1,88/×2,71).
