@@ -111,6 +111,7 @@ def lb_forward_packed(x, Vbits, v2, s, Ubits, u1, r, in_features, out_features,
     larger T -> split_k=8. See scripts/tune_layer.py / lb_layer_bench.py.
     """
     T = x.shape[0]
+    assert r % BK == 0 and r % BR == 0, f"r={r} must be a multiple of BK={BK} and BR={BR}"
     if split_k <= 0:
         split_k = 32 if T <= 16 else 8
     # a split must contain at least one BB chunk, and CHUNK must be a multiple of BB

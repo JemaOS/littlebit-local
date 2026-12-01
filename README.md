@@ -347,6 +347,37 @@ compensation résiduelle), vs `F.linear` FP16 (cuBLAS), RTX 4070 SUPER, min sur 
 (attention, 168 couches, embeddings) — le gain end-to-end resterait borné par les couches non
 factorisées et la boucle de décodage.
 
+### 6.9 Intégration des kernels packés dans le modèle complet
+
+`scripts/lb_packed_model.py` remplace chaque `LittleBitLinear` (144 dans OPT-1.3B) par un module qui
+appelle les kernels packés : 4 lancements par couche (2 par chemin, car `u1` diffère entre principal
+et résiduel, ce qui interdit la fusion en 2 GEMM utilisée par `fastlb.py`).
+
+**Correction validée** : PPL WikiText-2 **68,077** vs 68,007 pour le chemin dense (Δ +0,07 = bruit),
+erreur par couche ~1·10⁻³, et **32/32 tokens identiques** au chemin de référence sous CUDA Graph.
+
+| Chemin | decode bs1 (eager) | decode bs1 (CUDA Graph) | prefill bs1×2048 | pic VRAM | poids en VRAM |
+|---|---|---|---|---|---|
+| FP16 dense | 132 tok/s | 132 | 23,7k tok/s | 2,66 Go | 2,45 Go |
+| fusion dense (2 GEMM) | **162** | 162 | **28,8k** | 2,76 Go | 1,27 Go |
+| **packé 1-bit** | 52 (bridé par les lancements) | **155,6** | 9,4k | **1,62 Go** | **0,09 Go** |
+
+Trois enseignements :
+
+1. **En eager, le chemin packé est 3× plus lent** (52 vs 162 tok/s) : 576 lancements Triton par token,
+   soit ~8,6 ms de pur overhead Python (~15 µs/lancement) — le GPU n'est pas le problème.
+   **Les CUDA Graphs sont obligatoires** : ils ramènent à 155,6 tok/s (×3), à parité avec la fusion.
+2. **L'avantage réel du packé est la mémoire** : **90 Mo** de poids en VRAM contre **1 265 Mo** pour
+   les facteurs denses (**14×**), et un pic total de **1,62 Go contre 2,76 Go** (−41 %), pour la même
+   vitesse et la même qualité. C'est ce qui permet de faire tenir un modèle plus gros sur la carte.
+3. **Le 11,6× reste hors d'atteinte de bout en bout à bs=1**, et c'est structurel : le décodage est
+   une chaîne de 144 couches **séquentielles** (latence, pas bande passante : 35 Go/s utilisés), donc
+   réduire les octets lus ne raccourcit pas la chaîne. Le 11,6× du papier est un microbenchmark de
+   *couche* (parallélisme abondant) — c'est là qu'on l'a reproduit (×16,7, §6.8).
+
+Reproduction : `python scripts/lb_packed_model.py --check-ppl --bench` et
+`python scripts/graph_decode.py --packed --check --bench`.
+
 ## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 
 Le projet communautaire [LittleBitLLM/littlebit](https://huggingface.co/LittleBitLLM/littlebit)
@@ -415,6 +446,11 @@ génère du texte cohérent en local sur cette machine, sans GPU.
 - 2026-11-02 : meilleur modele : OPT-1.3B @0,55 BPW + ITQ, 6000 steps -> PPL 68,1 (x279 vs init),
   81 Mo de facteurs binaires, texte coherent, 69,9 tok/s ; ITQ = -29 % de PPL a budget egal ;
   limite identifiee : data-limited (5 epoques sur WikiText-2 train, 2 M tokens uniques).
+- 2026-12-01 : **intégration modèle complet** des kernels packés : PPL 68,077 vs 68,007 (Δ bruit),
+  32/32 tokens identiques sous CUDA Graph. Eager 52 tok/s (overhead de 576 lancements/token) ->
+  **155,6 tok/s sous graph** (parité avec la fusion, ×1,18 vs FP16), et surtout **90 Mo de poids en
+  VRAM contre 1 265 Mo (14×)** / pic 1,62 vs 2,76 Go. Le 11,6× end-to-end reste hors d'atteinte à
+  bs=1 : chaîne séquentielle de 144 couches, latence et non bande passante.
 - 2026-12-01 : **11,6× atteint au niveau couche** : kernel Triton à facteurs 1-bit packés
   (dépliage en registres + split-K) -> MLP 28672x8192 @0,1 BPW en **0,059 ms vs 0,990 ms FP16 =
   x16,7** (14,5-17,8), erreur 4,6e-4. A T>=512 c'est le ratio de calcul (5,4x) qui borne -> x4,6-5,0.
