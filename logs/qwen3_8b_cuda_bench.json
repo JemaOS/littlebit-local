@@ -1,11 +1,17 @@
 {
   "model": "LittleBitLLM/littlebit-qwen3-8b-0.55bpw",
   "gpu": "NVIDIA GeForce RTX 4070 SUPER (12 GB, sm_89)",
-  "kernels": "hand-written CUDA (2 launches/layer, split-K stage 2, transposed packed bits, shared-mem opt-in)",
-  "decode_tokens_per_s": {"eager": 43.8, "cuda_graph": 149.5, "previous_triton_graph": 64.4},
-  "prefill_tokens_per_s": 2331,
+  "kernels": "hand-written CUDA, 2 launches/layer (merged paths), split-K stage 2, bit-plane shared layout",
+  "decode_tokens_per_s": {"eager": 57.8, "cuda_graph": 147.5, "triton_graph_reference": 64.4},
+  "prefill_tokens_per_s": 2328,
   "peak_vram_gb": 3.24,
-  "quality": {"ppl_wikitext2": 24.477, "sample": " Paris, and the city is the capital of the French Republic. The capital is located in the French Riviera"},
-  "ceiling_estimation_tokens_per_s": 645,
+  "per_layer_us": {"stage1": 17.9, "stage2_standalone": 13.2, "total": 24.4},
+  "optimisations": {
+    "split_k_stage2": "0.0588 -> 0.0540 ms/layer",
+    "bitplane_shared_layout": "stage1 43.2 -> 17.9 us (32-way bank conflict removed)",
+    "totals_identity": "REJECTED: 23.4 vs 17.9 us (re-reads all shared; shared-bandwidth bound, not ALU)"
+  },
+  "quality": {"ppl_wikitext2": 24.477, "text_ok": true},
+  "ceiling_tokens_per_s": 645,
   "fraction_of_ceiling": 0.23
 }
