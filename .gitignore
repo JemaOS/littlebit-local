@@ -1,22 +1,22 @@
-# --- données lourdes / régénérables (jamais commitées) ---
+# --- heavy / regenerable data (never committed) ---
 venv/
 repo/
 models/
 out/
+data/
 *.part
 
-# --- sorties de compilation ---
+# --- build artefacts ---
 __pycache__/
 *.pyc
 *.pyo
 
-# --- journaux volumineux (les résultats chiffrés *.json sont versionnés) ---
+# --- bulky logs (the numeric *.json reports are versioned) ---
 logs/*.log
 logs/*.tfevents*
 logs/*.part
 
-# --- divers ---
+# --- misc ---
 .kilo/
 *.swp
 .DS_Store
-data/

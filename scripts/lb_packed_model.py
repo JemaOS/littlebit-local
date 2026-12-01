@@ -142,6 +142,9 @@ class PackedLittleBitLinear2(nn.Module):
 
 @torch.no_grad()
 def pack_model(model, dtype=torch.float16, merged=True):
+    if lb_forward_cuda is not None:
+        from lb_cuda import build as _build_cuda   # compile BEFORE any graph/compile context
+        _build_cuda()
     n = 0
     for name, mod in list(model.named_modules()):
         if not isinstance(mod, LittleBitLinear):
