@@ -453,9 +453,10 @@ Deux corrections qui ont compté, et un échec instructif :
 4. **Rejeté** : supprimer le staging de `x` (lecture directe depuis le global/L2) → **44,3 vs
    28,6 µs**. Le staging shared, malgré sa duplication par bloc, reste nettement meilleur.
 
-Effet bout-en-bout (Qwen3-8B @0,55, 12 Go) : **156 tok/s** sous CUDA Graph (147,5-156 selon la
-longueur de mesure ; 57,7 en eager), 2 312 tok/s en prefill, 3,24 Go. Soit **~24 % du plafond
-mémoire** (~645 tok/s), contre 10 % avant les kernels CUDA et 4 % avec Triton.
+Effet bout-en-bout (Qwen3-8B @0,55, 12 Go) : **161,7 tok/s** sous CUDA Graph (156 avec un split de
+6, 57,7 en eager), 2 317 tok/s en prefill, 3,24 Go. Soit **~25 % du plafond mémoire** (~645 tok/s),
+contre 10 % avant les kernels CUDA et 4 % avec Triton. Balayages : nombre de blocs de l'étage 1
+(56 optimal, 21 µs) et degré de split de l'étage 2 (9 warps optimal, 12,2 µs).
 
 ## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 
