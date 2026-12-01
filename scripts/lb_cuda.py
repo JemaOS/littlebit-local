@@ -207,12 +207,14 @@ torch::Tensor lb_forward_cuda(torch::Tensor x,      // (1, IN) fp16
     const char* tpb_env = getenv("LB_TPB1");
     const int TPB = tpb_env ? atoi(tpb_env) : 128;
     const char* bpsm_env = getenv("LB_BPSM1");
-    const int bpsm = bpsm_env ? atoi(bpsm_env) : 3;
+    const int bpsm = bpsm_env ? atoi(bpsm_env) : 1;
     const int warps_per_block = TPB / 32;
     int nblocks1 = (R + warps_per_block - 1) / warps_per_block;
     int nsm = 56;
     cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0);
     if (nblocks1 > nsm * bpsm) nblocks1 = nsm * bpsm;
+    const char* nblk_env = getenv("LB_NBLK1");
+    if (nblk_env) { int nb = atoi(nblk_env); if (nb > 0 && nb < nblocks1) nblocks1 = nb; }
     size_t shmem1 = 2 * IN * sizeof(float);
     TORCH_CHECK((long)shmem1 <= (long)dev_max_shmem,
                 "layer needs ", shmem1, " B of shared memory but device max is ", dev_max_shmem);
@@ -230,7 +232,8 @@ torch::Tensor lb_forward_cuda(torch::Tensor x,      // (1, IN) fp16
     }
 
     if (mode == 1) return z;                 // stage 1 only
-    const int NWARP = 6;                     // k-split (6 x 3 words for W_R = 18)
+    const char* nw2_env = getenv("LB_NWARP2");
+    const int NWARP = nw2_env ? atoi(nw2_env) : 9;
     const int TPB2 = NWARP * 32;             // 32 outputs per block
     const int nblocks2 = (OUT + 31) / 32;
     size_t shmem2 = (2 * R) * sizeof(float);

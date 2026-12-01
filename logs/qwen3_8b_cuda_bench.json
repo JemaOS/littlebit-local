@@ -4,7 +4,7 @@
   "kernels": "hand-written CUDA, 2 launches/layer (merged paths), split-K stage 2, bit-plane shared layout",
   "decode_tokens_per_s": {
     "eager": 57.8,
-    "cuda_graph": 156.0,
+    "cuda_graph": 161.7,
     "triton_graph_reference": 64.4,
     "cuda_graph_32tok_run": 147.5
   },
@@ -13,18 +13,20 @@
   "per_layer_us": {
     "stage1": 17.9,
     "stage2_standalone": 13.2,
-    "total": 24.4
+    "total": 24.4,
+    "stage2_split9": 12.2
   },
   "optimisations": {
     "split_k_stage2": "0.0588 -> 0.0540 ms/layer",
     "bitplane_shared_layout": "stage1 43.2 -> 17.9 us (32-way bank conflict removed)",
     "totals_identity": "REJECTED: 23.4 vs 17.9 us (re-reads all shared; shared-bandwidth bound, not ALU)",
-    "no_shared_stage1": "REJECTED: 44.3 vs 28.6 us (global/L2 reads beat shared staging badly)"
+    "no_shared_stage1": "REJECTED: 44.3 vs 28.6 us (global/L2 reads beat shared staging badly)",
+    "split_degree_sweep": "stage2 NWARP 6->9 best (13.1 -> 12.2 us); stage1 nblk 56 best"
   },
   "quality": {
     "ppl_wikitext2": 24.477,
     "text_ok": true
   },
   "ceiling_tokens_per_s": 645,
-  "fraction_of_ceiling": 0.24
+  "fraction_of_ceiling": 0.25
 }
