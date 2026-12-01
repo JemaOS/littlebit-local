@@ -315,6 +315,38 @@ GPU est **sous-utilisé** (petits GEMM), et le levier pratique est le **batch**,
    **CUDA Graphs** (capturer une passe de décodage à formes statiques) : attendu ×1,5-2 en decode.
 4. Le decode reste borné par la boucle séquentielle (1 token à la fois), pas par les poids.
 
+### 6.8 **Le 11,6× est atteint au niveau couche** (kernel Triton à facteurs 1-bit packés)
+
+Le 11,6× du papier est une mesure **couche** (MLP, pas de bout en bout). On l'a implémenté pour de
+vrai : `scripts/lb_triton.py` lit des **facteurs packés 1 bit/poids** (int32, 32 signes par mot),
+les déplie **en registres** en tuiles fp16 et fait les deux GEMM avec `tl.dot` — sans jamais
+matérialiser les matrices denses. Le kernel 1 est parallélisé par **split-K avec atomics**
+(sans lui, seulement 5 blocs pour 56 SMs).
+
+Couche du papier : MLP Llama2-70B (`out=28672`, `in=8192`), LittleBit 0,1 BPW (`r=320` avec
+compensation résiduelle), vs `F.linear` FP16 (cuBLAS), RTX 4070 SUPER, min sur 30 appels entrelacés :
+
+| T (tokens) | FP16 cuBLAS | kernel packé | **speedup** |
+|---|---|---|---|
+| **1** | 0,990 ms | **0,059 ms** | **×16,7** (14,5–17,8 sur 6 passes) |
+| 16 | 1,011 ms | 0,062 ms | ×16,4 |
+| 64 | 1,202 ms | 0,115 ms | ×10,5 |
+| 512 | 3,075 ms | 0,674 ms | ×4,6 |
+| 2048 | 13,214 ms | 2,621 ms | ×5,0 |
+
+- **Correction** : erreur relative 4,6·10⁻⁴ vs la référence fp32 (max |Δ| = 0,09 sur une échelle de 29).
+- **Pourquoi ça baisse avec T** : à T=1 le FP16 est limité par la lecture des 470 Mo de poids
+  (0,99 ms ≈ 470 Mo / 470 Go/s) alors que le kernel packé ne lit que **2,7 Mo** (×172 moins) ; il est
+  donc très au-dessous. À T≥512 le FP16 devient efficace en calcul et c'est le rapport de MACs
+  (**5,4×** à 0,1 BPW) qui borne — on retrouve ×4,6–5,0.
+- Reproduction : `python scripts/lb_layer_bench.py --correctness --perf --shapes 1 64 512`
+  (artefact : `logs/lb_layer_0.1.json`).
+
+**Conséquence** : au niveau couche, à 0,1 BPW, **on dépasse le 11,6× du papier sur cette machine**
+(×14,5–17,8 à T=1). Ce qui n'est *pas* fait : intégrer ces kernels dans le modèle complet
+(attention, 168 couches, embeddings) — le gain end-to-end resterait borné par les couches non
+factorisées et la boucle de décodage.
+
 ## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 
 Le projet communautaire [LittleBitLLM/littlebit](https://huggingface.co/LittleBitLLM/littlebit)
@@ -383,6 +415,9 @@ génère du texte cohérent en local sur cette machine, sans GPU.
 - 2026-11-02 : meilleur modele : OPT-1.3B @0,55 BPW + ITQ, 6000 steps -> PPL 68,1 (x279 vs init),
   81 Mo de facteurs binaires, texte coherent, 69,9 tok/s ; ITQ = -29 % de PPL a budget egal ;
   limite identifiee : data-limited (5 epoques sur WikiText-2 train, 2 M tokens uniques).
+- 2026-12-01 : **11,6× atteint au niveau couche** : kernel Triton à facteurs 1-bit packés
+  (dépliage en registres + split-K) -> MLP 28672x8192 @0,1 BPW en **0,059 ms vs 0,990 ms FP16 =
+  x16,7** (14,5-17,8), erreur 4,6e-4. A T>=512 c'est le ratio de calcul (5,4x) qui borne -> x4,6-5,0.
 - 2026-12-01 : CUDA Graphs (`graph_decode.py`) : 32/32 tokens identiques, +7 % seulement -> le
   goulot est l'utilisation GPU des petits GEMM, pas les lancements. Mesure batch : 161 -> 1 227 tok/s
   (bs1 -> bs8), 35 -> 263 Go/s = plafond mémoire ; 0,3 BPW ×1,48 vs FP16 à bs8.

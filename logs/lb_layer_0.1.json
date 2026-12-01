@@ -1,0 +1,41 @@
+{
+  "layer": {
+    "out": 28672,
+    "in": 8192,
+    "r": 320,
+    "bpw": 0.1
+  },
+  "gpu": "NVIDIA GeForce RTX 4070 SUPER",
+  "rows": [
+    {
+      "T": 1,
+      "fp16_ms": 0.9899,
+      "packed_ms": 0.0593,
+      "speedup": 16.69
+    },
+    {
+      "T": 16,
+      "fp16_ms": 1.0108,
+      "packed_ms": 0.0616,
+      "speedup": 16.4
+    },
+    {
+      "T": 64,
+      "fp16_ms": 1.2023,
+      "packed_ms": 0.1146,
+      "speedup": 10.49
+    },
+    {
+      "T": 512,
+      "fp16_ms": 3.0749,
+      "packed_ms": 0.6735,
+      "speedup": 4.57
+    },
+    {
+      "T": 2048,
+      "fp16_ms": 13.2141,
+      "packed_ms": 2.6209,
+      "speedup": 5.04
+    }
+  ]
+}
