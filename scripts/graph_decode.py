@@ -34,16 +34,17 @@ from utils.datautils import load_tokenizer  # noqa: E402
 class GraphGreedy:
     """Greedy decoder: dynamic prefill, then a captured single-token step."""
 
-    def __init__(self, model, dtype, max_new, prompt_len):
+    def __init__(self, model, dtype, max_new, prompt_len, batch=1):
         from transformers import StaticCache
         self.model = model.eval()
+        self.bs = batch
         self.max_len = prompt_len + max_new + 8
-        self.cache = StaticCache(config=model.config, max_batch_size=1,
+        self.cache = StaticCache(config=model.config, max_batch_size=batch,
                                  max_cache_len=self.max_len, device="cuda", dtype=dtype)
         dev = "cuda"
-        self.ids = torch.zeros((1, 1), dtype=torch.long, device=dev)
+        self.ids = torch.zeros((batch, 1), dtype=torch.long, device=dev)
         self.pos = torch.zeros((1,), dtype=torch.long, device=dev)
-        self.mask = torch.zeros((1, self.max_len), dtype=torch.long, device=dev)
+        self.mask = torch.zeros((batch, self.max_len), dtype=torch.long, device=dev)
         self.n = 0
 
         def step():
@@ -66,6 +67,8 @@ class GraphGreedy:
     @torch.inference_mode()
     def prefill(self, input_ids):
         n = input_ids.shape[1]
+        if input_ids.shape[0] != self.bs:
+            input_ids = input_ids.repeat(self.bs, 1)
         self.model(input_ids=input_ids, attention_mask=torch.ones_like(input_ids),
                    position_ids=torch.arange(n, device="cuda").view(1, n),
                    past_key_values=self.cache,
@@ -81,7 +84,7 @@ class GraphGreedy:
         return out[:, -1].argmax(-1, keepdim=True)
 
     def step(self, token):
-        self.ids.copy_(token.view(1, 1))
+        self.ids.copy_(token.view(self.bs, 1))
         self.pos.fill_(self.n)
         self.mask[:, self.n] = 1
         self.graph.replay()
@@ -106,6 +109,7 @@ def main():
     ap.add_argument("--littlebit_dir", default=None)
     ap.add_argument("--fuse", action="store_true")
     ap.add_argument("--packed", action="store_true", help="use the 1-bit packed Triton kernels")
+    ap.add_argument("--batch", type=int, default=1, help="sequences decoded in parallel (static shapes)")
     ap.add_argument("--dtype", default="float16", choices=["float16", "bfloat16"])
     ap.add_argument("--max_new", type=int, default=64)
     ap.add_argument("--reps", type=int, default=3)
@@ -136,18 +140,18 @@ def main():
                                                      low_cpu_mem_usage=True).eval().to("cuda")
     model.config.use_cache = True
 
-    gd = GraphGreedy(model, dtype, ns.max_new, enc["input_ids"].shape[1])
+    gd = GraphGreedy(model, dtype, ns.max_new, enc["input_ids"].shape[1], batch=ns.batch)
 
     # ---- equivalence: graph vs non-graph manual loop ----
     if ns.check:
-        ref = GraphGreedy(model, dtype, ns.max_new, enc["input_ids"].shape[1])
+        ref = GraphGreedy(model, dtype, ns.max_new, enc["input_ids"].shape[1], batch=ns.batch)
         nxt = ref.prefill(enc["input_ids"])
         toks_ref = []
         for _ in range(ns.max_new):
-            toks_ref.append(int(nxt))
+            toks_ref.append(int(nxt.reshape(-1)[0]))
             # non-graph step: recompute with a fresh dynamic cache is expensive; instead reuse the
             # same static cache but call the *eager* step (shapes are already static)
-            ref.ids.copy_(nxt.view(1, 1)); ref.pos.fill_(ref.n); ref.mask[:, ref.n] = 1
+            ref.ids.copy_(nxt.view(ref.bs, 1)); ref.pos.fill_(ref.n); ref.mask[:, ref.n] = 1
             with torch.inference_mode():
                 lg = ref._step()
             ref.n += 1
@@ -155,7 +159,7 @@ def main():
         nxt = gd.prefill(enc["input_ids"])
         toks_g = []
         for _ in range(ns.max_new):
-            toks_g.append(int(nxt))
+            toks_g.append(int(nxt.reshape(-1)[0]))
             nxt = gd.step(nxt)
         same = sum(a == b for a, b in zip(toks_ref, toks_g))
         print(f"equivalence: {same}/{ns.max_new} tokens identiques (eager vs CUDA graph)")
@@ -178,12 +182,15 @@ def main():
                 nxt = gd.step(nxt)
             torch.cuda.synchronize()
             gt.append(time.perf_counter() - t0)
-        graph_tps = ns.max_new / min(gt)
+        graph_tps = ns.max_new * ns.batch / min(gt)
 
-        _, hf_s = hf_generate(model, enc, ns.max_new, pad)
-        hf_tps = ns.max_new / hf_s
-        print(f"decode: CUDA graph {graph_tps:.1f} tok/s | HF generate(static) {hf_tps:.1f} tok/s "
-              f"| x{graph_tps/hf_tps:.2f}")
+        if ns.packed:
+            print(f"decode: CUDA graph {graph_tps:.1f} tok/s (bs={ns.batch}, packed kernels)")
+        else:
+            _, hf_s = hf_generate(model, enc, ns.max_new, pad)
+            hf_tps = ns.max_new / hf_s
+            print(f"decode: CUDA graph {graph_tps:.1f} tok/s | HF generate(static) {hf_tps:.1f} tok/s "
+                  f"| x{graph_tps/hf_tps:.2f}")
 
 
 if __name__ == "__main__":
