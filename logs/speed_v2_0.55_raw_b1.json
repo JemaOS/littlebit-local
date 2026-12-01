@@ -1,0 +1,54 @@
+{
+  "dtype": "float16",
+  "batch": 1,
+  "seqlen": 2048,
+  "reps": 5,
+  "variants": {
+    "fp16_dense": {
+      "prefill_tokens_per_s": 23631.1,
+      "prefill_min_s": 0.0867,
+      "prefill_all_s": [
+        0.0867,
+        0.0867,
+        0.1095,
+        0.1047,
+        0.0999
+      ],
+      "decode_tokens_per_s": 130.76,
+      "decode_min_s": 0.4895,
+      "decode_all_s": [
+        0.489,
+        0.51,
+        0.552,
+        0.553,
+        0.546
+      ]
+    },
+    "littlebit": {
+      "prefill_tokens_per_s": 18670.8,
+      "prefill_min_s": 0.1097,
+      "prefill_all_s": [
+        0.1097,
+        0.1107,
+        0.1256,
+        0.1211,
+        0.1215
+      ],
+      "decode_tokens_per_s": 71.11,
+      "decode_min_s": 0.9,
+      "decode_all_s": [
+        1.164,
+        1.2,
+        0.903,
+        0.9,
+        0.977
+      ]
+    }
+  },
+  "speedup": {
+    "littlebit": {
+      "prefill": 0.79,
+      "decode": 0.54
+    }
+  }
+}
