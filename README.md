@@ -431,6 +431,30 @@ Note de compilation : `nvcc 12.0` du système ne supporte pas gcc 13 → `-ccbin
 (`lb_cuda.build()`), et le shared memory dynamique des couches `fc1/fc2` (IN=12288, 96 Ko) exige
 l'opt-in `cudaFuncAttributeMaxDynamicSharedMemorySize` (max 99 Ko par bloc en sm_89).
 
+### 6.12 Réglage des kernels CUDA : où partent les 24 µs par couche
+
+Mesure par étage (`mode` 1/2 du binding) sur une couche 4096×4096, r=576 :
+
+| Étage | temps | plancher mémoire |
+|---|---|---|
+| 1 (`z = x V^T s`, 2 chemins, 590 Ko de bits) | **17,9 µs** | ~1,8 µs + staging de x |
+| 2 (`y = u1p·z_p U_p^T + u1r·z_r U_r^T`, 590 Ko) | **13,2 µs** (dont 6,5 µs en pipeline) | ~1,8 µs |
+| **total / couche** | **24,4 µs** | ~5,6 µs |
+
+Deux corrections qui ont compté, et un échec instructif :
+
+1. **Conflit de banques 32 voies dans l'étage 1** (les lanes lisaient le même banc à stride 32 floats) :
+   layout shared en **plans de bits** (`x[w*32+j]` stocké à `j*W_IN + w`) → **43,2 → 17,9 µs**.
+2. **Split-K intra-bloc sur 6 warps** à l'étage 2 (1 lane par sortie) + 4 accumulateurs :
+   0,0588 → 0,0540 ms/couche.
+3. **Rejeté** : l'identité `Σ(2b−1)x = 2Σbx − Σx` pour économiser 3 opérations sur 6 → **23,4 vs
+   17,9 µs**, parce qu'elle relit tout le shared une seconde fois : le kernel est limité par la
+   bande passante shared, pas par l'ALU.
+
+Effet bout-en-bout (Qwen3-8B @0,55, 12 Go) : **147,5 tok/s** sous CUDA Graph (57,8 en eager),
+2 328 tok/s en prefill, 3,24 Go. Soit **23 % du plafond mémoire** (~645 tok/s), contre 10 % avant
+les kernels CUDA et 4 % avec Triton.
+
 ## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 
 Le projet communautaire [LittleBitLLM/littlebit](https://huggingface.co/LittleBitLLM/littlebit)
@@ -499,6 +523,9 @@ génère du texte cohérent en local sur cette machine, sans GPU.
 - 2026-11-02 : meilleur modele : OPT-1.3B @0,55 BPW + ITQ, 6000 steps -> PPL 68,1 (x279 vs init),
   81 Mo de facteurs binaires, texte coherent, 69,9 tok/s ; ITQ = -29 % de PPL a budget egal ;
   limite identifiee : data-limited (5 epoques sur WikiText-2 train, 2 M tokens uniques).
+- 2026-12-01 : **réglage CUDA** : conflit de banques shared corrigé par layout en plans de bits
+  (étage 1 : 43,2 -> 17,9 µs) ; split-K étage 2 ; l'identité des totaux est **rejetée** (23,4 vs
+  17,9 µs, limité par la bande passante shared). Par couche 24,4 µs, 8B à **147,5 tok/s** graph.
 - 2026-12-01 : **kernels CUDA faits main** (2 lancements/couche, split-K, bits transposés) :
   Qwen3-8B @0,55 passe de 64,4 (Triton+graph) à **149,5 tok/s** (+2,3x) sous CUDA Graph, texte
   cohérent, 3,24 Go. On passe de 10 % à **23 % du plafond mémoire** (~645 tok/s).
