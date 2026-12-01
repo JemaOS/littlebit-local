@@ -1,0 +1,15 @@
+{
+  "model": "LittleBitLLM/littlebit-qwen3-8b-0.55bpw",
+  "gpu": "NVIDIA GeForce RTX 4070 SUPER (12 GB)",
+  "dtype": "float16",
+  "config": "packed 1-bit Triton kernels, merged paths (2 launches/layer), CUDA-graph decode",
+  "decode_tokens_per_s": {"eager_4kernels": 21.1, "eager_merged": 31.4, "graph_4kernels": 47.4,
+                           "graph_merged": 57.3, "graph_merged_tuned": 64.4},
+  "prefill_tokens_per_s": {"eager_merged": 2085, "tuned": 2332},
+  "peak_vram_gb": 2.98,
+  "packed_weights_mb": {"binary_factors": 466.3, "scales": 24.1},
+  "quality": {"ppl_wikitext2": 24.477, "fp16_reference_ppl": 9.73,
+              "sample": " Paris, and the city is the capital of the French Republic. The capital is located in the French Riviera"},
+  "layer_kernel_ms_4096x4096_r576": {"tl_dot_stage1": 0.0286, "tl_dot_stage2": 0.0289,
+                                      "gemv_alternative": 0.0768, "note": "GEMV loses to tl.dot"}
+}
