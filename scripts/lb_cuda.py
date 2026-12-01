@@ -1,0 +1,207 @@
+"""Hand-written CUDA GEMV kernels for LittleBit (T==1 decode), 1-bit packed factors.
+
+Two launches per layer (primary + residual merged, like the Triton *_2 kernels):
+
+  stage 1 : z[0:R]   = (x*v2p) Vp^T * sp      (one warp per rank; V packed (R, IN/32))
+            z[R:2R]  = (x*v2r) Vr^T * sr
+  stage 2 : y[o]     = u1p*( (2*bits_p - 1) . z_p ) + u1r*( (2*bits_r - 1) . z_r )
+            (one lane per output; U stored ***transposed*** (R/32, OUT) for coalesced reads)
+
+Identity used: sum_k (2*bit-1)*z_k = 2*sum_{bit set} z_k - sum_k z_k, so each lane only needs
+`fma(bit, z, acc)` plus one subtraction of the (block-reduced) total.
+
+Compiled lazily with torch.utils.cpp_extension.load_inline (needs nvcc).
+"""
+import torch
+from torch.utils.cpp_extension import load_inline
+
+_CUDA_SRC = r"""
+#include <torch/extension.h>
+#include <cuda_fp16.h>
+
+// ---------------------------------------------------------------- stage 1
+// grid: ceil(R/2 * warps_per_block ...) -> we launch one warp per (rank, path)
+// block: 128 threads (4 warps); shared: sx_p[IN], sx_r[IN] (float)
+__global__ void lb_first_kernel(const __half* __restrict__ x,
+                                const __half* __restrict__ v2p,
+                                const int* __restrict__ Vbp,
+                                const __half* __restrict__ sp,
+                                const __half* __restrict__ v2r,
+                                const int* __restrict__ Vbr,
+                                const __half* __restrict__ sr,
+                                float* __restrict__ z,
+                                int IN, int R, int W_IN) {
+    extern __shared__ float smem[];          // [IN] primary, [IN] residual
+    float* sx_p = smem;
+    float* sx_r = smem + IN;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = blockDim.x >> 5;
+
+    for (int i = tid; i < IN; i += blockDim.x) {
+        float v = __half2float(x[i]);
+        sx_p[i] = v * __half2float(v2p[i]);
+        sx_r[i] = v * __half2float(v2r[i]);
+    }
+    __syncthreads();
+
+    int k = blockIdx.x * nwarp + warp;       // rank index
+    if (k >= R) return;
+
+    float acc_p = 0.f, acc_r = 0.f;
+    const int* vp = Vbp + (long)k * W_IN;
+    const int* vr = Vbr + (long)k * W_IN;
+    for (int w = lane; w < W_IN; w += 32) {
+        int wp = vp[w];
+        int wr = vr[w];
+        int base = w * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            acc_p = fmaf((float)((wp >> j) & 1) * 2.f - 1.f, sx_p[base + j], acc_p);
+            acc_r = fmaf((float)((wr >> j) & 1) * 2.f - 1.f, sx_r[base + j], acc_r);
+        }
+    }
+    // warp reduction
+    for (int off = 16; off > 0; off >>= 1) {
+        acc_p += __shfl_down_sync(0xffffffff, acc_p, off);
+        acc_r += __shfl_down_sync(0xffffffff, acc_r, off);
+    }
+    if (lane == 0) {
+        z[k] = acc_p * __half2float(sp[k]);
+        z[R + k] = acc_r * __half2float(sr[k]);
+    }
+}
+
+// ---------------------------------------------------------------- stage 2
+// 32 outputs per block, NWARP warps splitting the k (rank) range -> block reduction.
+__global__ void lb_second_kernel(const float* __restrict__ z,
+                                 const int* __restrict__ Ubp,
+                                 const __half* __restrict__ u1p,
+                                 const int* __restrict__ Ubr,
+                                 const __half* __restrict__ u1r,
+                                 __half* __restrict__ y,
+                                 int R, int OUT, int W_R, int NWARP) {
+    extern __shared__ float sz[];            // [2R]
+    __shared__ float part_p[8][32];
+    __shared__ float part_r[8][32];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 2 * R; i += blockDim.x) sz[i] = z[i];
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int o = blockIdx.x * 32 + lane;
+    const int wstart = warp * W_R / NWARP;
+    const int wend = (warp + 1) * W_R / NWARP;
+
+    float ap0 = 0.f, ap1 = 0.f, ar0 = 0.f, ar1 = 0.f;
+    if (o < OUT) {
+        for (int w = wstart; w < wend; ++w) {
+            int wp = Ubp[(long)w * OUT + o];
+            int wr = Ubr[(long)w * OUT + o];
+            int base = w * 32;
+#pragma unroll
+            for (int j = 0; j < 32; j += 2) {
+                float bp0 = (float)((wp >> j) & 1) * 2.f - 1.f;
+                float bp1 = (float)((wp >> (j + 1)) & 1) * 2.f - 1.f;
+                float br0 = (float)((wr >> j) & 1) * 2.f - 1.f;
+                float br1 = (float)((wr >> (j + 1)) & 1) * 2.f - 1.f;
+                ap0 = fmaf(bp0, sz[base + j], ap0);
+                ap1 = fmaf(bp1, sz[base + j + 1], ap1);
+                ar0 = fmaf(br0, sz[R + base + j], ar0);
+                ar1 = fmaf(br1, sz[R + base + j + 1], ar1);
+            }
+        }
+    }
+    part_p[warp][lane] = ap0 + ap1;
+    part_r[warp][lane] = ar0 + ar1;
+    __syncthreads();
+
+    if (warp == 0 && o < OUT) {
+        float sp = 0.f, sr = 0.f;
+        for (int w = 0; w < NWARP; ++w) { sp += part_p[w][lane]; sr += part_r[w][lane]; }
+        float v = sp * __half2float(u1p[o]) + sr * __half2float(u1r[o]);
+        y[o] = __float2half(v);
+    }
+}
+
+// ---------------------------------------------------------------- launcher
+torch::Tensor lb_forward_cuda(torch::Tensor x,      // (1, IN) fp16
+                              torch::Tensor Vbp,    // (R, IN/32) int32
+                              torch::Tensor v2p, torch::Tensor sp,
+                              torch::Tensor Ubp_t,  // (R/32, OUT) int32
+                              torch::Tensor u1p,
+                              torch::Tensor Vbr, torch::Tensor v2r, torch::Tensor sr,
+                              torch::Tensor Ubr_t, torch::Tensor u1r) {
+    const int IN = x.size(1);
+    const int R  = Vbp.size(0);
+    const int OUT = Ubp_t.size(1);
+    const int W_IN = IN / 32;
+    const int W_R = R / 32;
+
+    static int dev_max_shmem = -1;
+    if (dev_max_shmem < 0) {
+        cudaDeviceGetAttribute(&dev_max_shmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
+        cudaFuncSetAttribute(lb_first_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dev_max_shmem);
+        // stage 2 also uses 2 KB of static shared (partials): leave headroom
+        cudaFuncSetAttribute(lb_second_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             dev_max_shmem > 65536 ? 65536 : dev_max_shmem - 4096);
+    }
+    auto z = torch::empty({2 * R}, x.options().dtype(torch::kFloat32));
+    auto y = torch::empty({1, OUT}, x.options());
+
+    const int TPB = 128;                     // 4 warps
+    const int warps_per_block = TPB / 32;
+    const int nblocks1 = (R + warps_per_block - 1) / warps_per_block;
+    size_t shmem1 = 2 * IN * sizeof(float);
+    TORCH_CHECK((long)shmem1 <= (long)dev_max_shmem,
+                "layer needs ", shmem1, " B of shared memory but device max is ", dev_max_shmem);
+    lb_first_kernel<<<nblocks1, TPB, shmem1>>>(
+        (const __half*)x.data_ptr(), (const __half*)v2p.data_ptr(), Vbp.data_ptr<int>(),
+        (const __half*)sp.data_ptr(), (const __half*)v2r.data_ptr(), Vbr.data_ptr<int>(),
+        (const __half*)sr.data_ptr(), z.data_ptr<float>(), IN, R, W_IN);
+
+    const int NWARP = 6;                     // k-split (6 x 3 words for W_R = 18)
+    const int TPB2 = NWARP * 32;             // 32 outputs per block
+    const int nblocks2 = (OUT + 31) / 32;
+    size_t shmem2 = (2 * R) * sizeof(float);
+    lb_second_kernel<<<nblocks2, TPB2, shmem2>>>(
+        z.data_ptr<float>(), Ubp_t.data_ptr<int>(), (const __half*)u1p.data_ptr(),
+        Ubr_t.data_ptr<int>(), (const __half*)u1r.data_ptr(), (__half*)y.data_ptr(),
+        R, OUT, W_R, NWARP);
+    cudaError_t e2 = cudaGetLastError();
+    TORCH_CHECK(e2 == cudaSuccess, "lb_second launch failed: ", cudaGetErrorString(e2));
+    return y;
+}
+"""
+
+_CPP_SRC = """
+torch::Tensor lb_forward_cuda(torch::Tensor x, torch::Tensor Vbp, torch::Tensor v2p,
+                              torch::Tensor sp, torch::Tensor Ubp_t, torch::Tensor u1p,
+                              torch::Tensor Vbr, torch::Tensor v2r, torch::Tensor sr,
+                              torch::Tensor Ubr_t, torch::Tensor u1r);
+"""
+
+_mod = None
+
+
+def build(verbose=False):
+    global _mod
+    if _mod is None:
+        _mod = load_inline(
+            name="lb_gemv_cuda",
+            cpp_sources=_CPP_SRC,
+            cuda_sources=_CUDA_SRC,
+            functions=["lb_forward_cuda"],
+            extra_cuda_cflags=["-O3", "--use_fast_math", "-ccbin", "clang-14"],
+            verbose=verbose,
+        )
+    return _mod
+
+
+def lb_forward_cuda(x, Vbp, v2p, sp, Ubp_t, u1p, Vbr, v2r, sr, Ubr_t, u1r):
+    """T==1 forward. Ubp_t/Ubr_t must ALREADY be transposed (W_R, out) -- do it at pack time."""
+    mod = build()
+    return mod.lb_forward_cuda(x.contiguous(), Vbp, v2p, sp, Ubp_t, u1p,
+                               Vbr, v2r, sr, Ubr_t, u1r)

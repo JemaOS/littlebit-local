@@ -32,6 +32,10 @@ from quantization.utils import apply_littlebit_patch  # noqa: E402,F401
 from quantization.modules import LittleBitLinear  # noqa: E402
 
 from lb_triton import lb_forward_packed, lb_forward_packed2, pack_bits  # noqa: E402
+try:
+    from lb_cuda import lb_forward_cuda  # noqa: E402
+except Exception:  # pragma: no cover
+    lb_forward_cuda = None
 
 
 def pack_V(V, r_pad):
@@ -110,7 +114,10 @@ class PackedLittleBitLinear2(nn.Module):
             ("r", mod.V_R, mod.U_R, mod.v2_R, mod.v1_R, mod.u2_R, mod.u1_R),
         ):
             self.register_buffer(f"Vb{tag}", pack_V(V, self.r_pad))
-            self.register_buffer(f"Ub{tag}", pack_U(U, self.r_pad))
+            ub = pack_U(U, self.r_pad)
+            self.register_buffer(f"Ub{tag}", ub)                    # Triton (prefill)
+            # transposed copy for the CUDA GEMV (coalesced reads), done once at pack time
+            self.register_buffer(f"UbT{tag}", ub.t().contiguous())
             s_pad = torch.zeros(self.r_pad, device=V.device, dtype=torch.float16)
             s_pad[: (v1 * u2).numel()] = (v1 * u2).reshape(-1)
             self.register_buffer(f"s{tag}", s_pad)
@@ -121,9 +128,13 @@ class PackedLittleBitLinear2(nn.Module):
     def forward(self, x):
         *lead, hid = x.shape
         x2 = x.reshape(-1, hid).contiguous().to(torch.float16)
-        y = lb_forward_packed2(x2, self.Vbp, self.v2p, self.sp, self.Ubp, self.u1p,
-                               self.Vbr, self.v2r, self.sr, self.Ubr, self.u1r,
-                               self.r_pad, self.in_f, self.out_f)
+        if x2.shape[0] == 1 and lb_forward_cuda is not None and hasattr(self, "UbTp"):
+            y = lb_forward_cuda(x2, self.Vbp, self.v2p, self.sp, self.UbTp, self.u1p,
+                                self.Vbr, self.v2r, self.sr, self.UbTr, self.u1r)
+        else:
+            y = lb_forward_packed2(x2, self.Vbp, self.v2p, self.sp, self.Ubp, self.u1p,
+                                   self.Vbr, self.v2r, self.sr, self.Ubr, self.u1r,
+                                   self.r_pad, self.in_f, self.out_f)
         if self.bias is not None:
             y = y + self.bias
         return y.reshape(*lead, self.out_f)
