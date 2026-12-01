@@ -403,6 +403,34 @@ parce que chaque couche est une **dépendance séquentielle** de 30-60 µs. Les 
 mécaniques mais lourds : kernels **CUDA** faits main (warp-level popcount/dp4a) au lieu de Triton, et
 surtout le **batch** (le débit total scale ~linéairement : à bs=8 on amortit la lecture des poids).
 
+### 6.11 Kernels CUDA faits main : 64 → **149,5 tok/s** sur le 8B
+
+`scripts/lb_cuda.py` remplace Triton pour le décodage (T=1) par **deux kernels CUDA** par couche :
+
+- **étage 1** (`z = (x·v2)V^T·s`, primaire + résiduel dans le même lancement) : un **warp par rang**,
+  activations pré-multipliées en shared memory, réduction warp.
+- **étage 2** (`y = u1p·(z_p U_p^T) + u1r·(z_r U_r^T)`) : un **lane par sortie**, facteurs **transposés
+  au moment du pack** (`(W_R, out)`) pour des lectures coalescées, **split-K intra-bloc sur 6 warps**
+  + réduction partagée (sans atomics), 4 accumulateurs pour casser la chaîne de dépendance.
+- Les bits ne sont jamais matérialisés : extraction `(w >> j) & 1` → `±1` en FMA.
+
+| Qwen3-8B @0,55 BPW (12 Go) | decode bs1 | prefill | pic VRAM |
+|---|---|---|---|
+| Triton + CUDA Graph (§6.10) | 64,4 tok/s | 2 332 tok/s | 2,98 Go |
+| **CUDA fait main, eager** | 43,8 tok/s | — | 3,24 Go |
+| **CUDA fait main + CUDA Graph** | **149,5 tok/s** (×2,3) | 2 331 tok/s | 3,24 Go |
+
+Qualité inchangée : mêmes sorties (texte cohérent), PPL 24,48. Artefact : `logs/qwen3_8b_cuda_bench.json`.
+
+**On passe de 10 % à 23 % du plafond mémoire** (~645 tok/s à 330 Go/s). Le reste est encore de la
+latence par couche : 252 couches × ~27 µs. Leviers restants (mécaniques) : décomposer l'étage 1 en
+split-K (il n'a que 1 152 warps, ~1 par SM par path), fusionner les deux étages en un noyau
+persistant, et monter le split de l'étage 2 (6 warps actuellement).
+
+Note de compilation : `nvcc 12.0` du système ne supporte pas gcc 13 → `-ccbin clang-14`
+(`lb_cuda.build()`), et le shared memory dynamique des couches `fc1/fc2` (IN=12288, 96 Ko) exige
+l'opt-in `cudaFuncAttributeMaxDynamicSharedMemorySize` (max 99 Ko par bloc en sm_89).
+
 ## 7. Référence communauté « H200 » — étalon réaliste (et validation de nos choix)
 
 Le projet communautaire [LittleBitLLM/littlebit](https://huggingface.co/LittleBitLLM/littlebit)
@@ -471,6 +499,9 @@ génère du texte cohérent en local sur cette machine, sans GPU.
 - 2026-11-02 : meilleur modele : OPT-1.3B @0,55 BPW + ITQ, 6000 steps -> PPL 68,1 (x279 vs init),
   81 Mo de facteurs binaires, texte coherent, 69,9 tok/s ; ITQ = -29 % de PPL a budget egal ;
   limite identifiee : data-limited (5 epoques sur WikiText-2 train, 2 M tokens uniques).
+- 2026-12-01 : **kernels CUDA faits main** (2 lancements/couche, split-K, bits transposés) :
+  Qwen3-8B @0,55 passe de 64,4 (Triton+graph) à **149,5 tok/s** (+2,3x) sous CUDA Graph, texte
+  cohérent, 3,24 Go. On passe de 10 % à **23 % du plafond mémoire** (~645 tok/s).
 - 2026-12-01 : **Qwen3-8B @0,55 BPW sur 12 Go** : 21,1 (eager 4 kernels) -> 31,4 (chemins fusionnés)
   -> 57,3 (CUDA Graph) -> **64,4 tok/s** (tuiles ajustées), 2 332 tok/s en prefill, **2,98 Go** de
   VRAM ; PPL 24,48 et texte cohérent. Chemin GEMV T=1 testé et **rejeté** (0,077 vs 0,064 ms/couche).
